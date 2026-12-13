@@ -16,4 +16,4 @@ Panchayats in Kerala at a glance from Wikidata.
 - [Jinoy Tom Jacob](https://www.wikidata.org/wiki/User:Gnoeee)
 
 ## Data powered by 
-![Wkidata](Images/Wikidata_Stamp_Rec_Light.png)
+![Wikidata](Images/Wikidata_Stamp_Rec_Light.png)

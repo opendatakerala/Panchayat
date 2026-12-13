@@ -1,35 +1,91 @@
-function switchLanguage() {
-  var selectedLanguage = document.getElementById("language-select").value;
-  var elements = document.getElementsByClassName("lang");
-  for (var i = 0; i < elements.length; i++) {
-    var element = elements[i];
-    if (selectedLanguage === "ml") {
-      element.textContent = element.getAttribute("data-ml");
-    } else if (selectedLanguage === "en") {
-      element.textContent = element.getAttribute("data-en");
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Endpoints and queries
+// ---------------------------------------------------------------------------
+
+const ODK_ENDPOINT = 'https://opendatakerala.wikibase.cloud/query/sparql';
+const WIKIDATA_ENDPOINT = 'https://query.wikidata.org/sparql';
+
+// Local bodies, codes and ward counts from OpenDataKerala.
+// (Population and LGD code come from Wikidata in a separate request: a
+// federated SERVICE call made this query time out.)
+const ODK_QUERY = `
+PREFIX wd:  <https://opendatakerala.wikibase.cloud/entity/>
+PREFIX wdt: <https://opendatakerala.wikibase.cloud/prop/direct/>
+PREFIX p:   <https://opendatakerala.wikibase.cloud/prop/>
+PREFIX ps:  <https://opendatakerala.wikibase.cloud/prop/statement/>
+PREFIX pq:  <https://opendatakerala.wikibase.cloud/prop/qualifier/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX wikibase: <http://wikiba.se/ontology#>
+PREFIX bd: <http://www.bigdata.com/rdf#>
+
+SELECT ?item ?ilen ?ilml ?district ?districtLabel ?SEC_Kerala_code ?LSG_localbody_code
+  # 2015: point in time = 2015, or end time = 2025
+  (COALESCE(SAMPLE(?no2015_pt), SAMPLE(?no2015_end)) AS ?no_of_wards_2015)
+  # 2025: start time = 2025, else fall back to the 2015 value
+  (COALESCE(SAMPLE(?no2025_start), SAMPLE(?no2015_pt), SAMPLE(?no2015_end)) AS ?no_of_wards_2025)
+WHERE {
+  ?item wdt:P2 ?type .
+  VALUES ?type { wd:Q969 wd:Q24 wd:Q967 wd:Q968 wd:Q1064 }
+
+  OPTIONAL { ?item rdfs:label ?ilml . FILTER(LANG(?ilml) = "ml") }
+  OPTIONAL { ?item rdfs:label ?ilen . FILTER(LANG(?ilen) = "en") }
+  OPTIONAL { ?item wdt:P5  ?district . }
+  OPTIONAL { ?item wdt:P21 ?SEC_Kerala_code . }
+  OPTIONAL { ?item wdt:P20 ?LSG_localbody_code . }
+
+  OPTIONAL {
+    {
+      ?item p:P19 ?stmt2015_pt .
+      ?stmt2015_pt ps:P19 ?no2015_pt ; pq:P27 ?pt2015 .
+      FILTER(YEAR(?pt2015) = 2015)
+    }
+    UNION
+    {
+      ?item p:P19 ?stmt2015_end .
+      ?stmt2015_end ps:P19 ?no2015_end ; pq:P29 ?end2025 .
+      FILTER(YEAR(?end2025) = 2025)
     }
   }
-}
-
-document.addEventListener('DOMContentLoaded', function () {
-  var switchElement = document.querySelector('.lang-switch');
-  switchElement.style.display = 'block';
-
-  var langElements = document.querySelectorAll('.lang');
-  for (var i = 0; i < langElements.length; i++) {
-    langElements[i].addEventListener('click', function () {
-      switchElement.style.display = 'inline';
-    });
+  OPTIONAL {
+    ?item p:P19 ?stmt2025_start .
+    ?stmt2025_start ps:P19 ?no2025_start ; pq:P28 ?start2025 .
+    FILTER(YEAR(?start2025) = 2025)
   }
-});
 
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+}
+GROUP BY ?item ?ilen ?ilml ?district ?districtLabel ?SEC_Kerala_code ?LSG_localbody_code
+`;
 
-// Global data storage
+// Population and LGD code from Wikidata, keyed by Kerala LSG code (P8573).
+const WIKIDATA_QUERY = `
+SELECT ?lsg ?population ?male ?female ?lgd WHERE {
+  ?item wdt:P8573 ?lsg .
+  OPTIONAL { ?item wdt:P1082 ?population . }
+  OPTIONAL { ?item wdt:P1540 ?male . }
+  OPTIONAL { ?item wdt:P1539 ?female . }
+  OPTIONAL { ?item wdt:P6425 ?lgd . }
+}
+`;
+
+const UI_TEXT = {
+  ml: { selectPanchayat: 'പഞ്ചായത്ത് തിരഞ്ഞെടുക്കുക', district: 'ജില്ല', loadError: 'ഡാറ്റ ലഭ്യമാക്കാനായില്ല. പേജ് വീണ്ടും ലോഡ് ചെയ്യുക.', unknown: 'അജ്ഞാതം' },
+  en: { selectPanchayat: 'Select Panchayat', district: 'District', loadError: 'Error loading data. Please refresh the page.', unknown: 'Unknown' }
+};
+
+const NA = 'N/A';
+
+// ---------------------------------------------------------------------------
+// State and DOM
+// ---------------------------------------------------------------------------
+
 let lsgData = [];
 let selectedYear = '2025';
 
+const languageSelect = document.getElementById('language-select');
 const locationSelect = document.getElementById('location-select');
-locationSelect.disabled = true;
 const panchayatSelect = document.getElementById('panchayat-select');
 const panchayatTable = document.getElementById('panchayat-table');
 const populationTable = document.getElementById('population-table');
@@ -37,303 +93,228 @@ const panchayatData = document.getElementById('panchayat-data');
 const populationData = document.getElementById('population-data');
 const loadingAnimation = document.getElementById('loading-animation');
 const selectedPanchayat = document.getElementById('selected-panchayat');
+const selectedLocation = document.getElementById('selected-location');
 const wardsCountElement = document.getElementById('wards-count');
+const sidenav = document.getElementById('mySidenav');
 const yearRadios = document.querySelectorAll('input[name="year"]');
 
-// Helper to clear displays
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function currentLang() {
+  return languageSelect.value === 'en' ? 'en' : 'ml';
+}
+
+function t(key) {
+  return UI_TEXT[currentLang()][key];
+}
+
+function labelOf(item) {
+  const ml = item.ilml && item.ilml.value;
+  const en = item.ilen && item.ilen.value;
+  return (currentLang() === 'ml' ? ml || en : en || ml) || t('unknown');
+}
+
+function valueOf(binding, key) {
+  return binding && binding[key] ? binding[key].value : '';
+}
+
+function formatNumber(value) {
+  if (!value) return NA;
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toLocaleString('en-IN') : value;
+}
+
+// Replace a <tbody>'s content with one row of cells (text only, never HTML).
+function fillRow(tbody, values) {
+  const row = document.createElement('tr');
+  values.forEach(value => {
+    const cell = document.createElement('td');
+    cell.className = 'has-text-centered';
+    cell.textContent = value || NA;
+    row.appendChild(cell);
+  });
+  tbody.replaceChildren(row);
+}
+
 function clearDisplays() {
   selectedPanchayat.textContent = '';
   wardsCountElement.textContent = '';
-  panchayatData.innerHTML = '';
-  populationData.innerHTML = '';
+  panchayatData.replaceChildren();
+  populationData.replaceChildren();
   panchayatTable.style.display = 'none';
   populationTable.style.display = 'none';
+  sidenav.style.display = 'none';
 }
 
-// 1. Fetch ALL LSG Data from OpenDataKerala on Load (Federated Query)
-function fetchAllLSGData() {
+async function runQuery(endpoint, query, usePost) {
+  const options = { headers: { Accept: 'application/sparql-results+json' } };
+  let url = endpoint;
+  if (usePost) {
+    options.method = 'POST';
+    options.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    options.body = 'query=' + encodeURIComponent(query);
+  } else {
+    url += '?query=' + encodeURIComponent(query);
+  }
+  const response = await fetch(url, options);
+  if (!response.ok) {
+    throw new Error(`${endpoint} returned HTTP ${response.status}`);
+  }
+  const data = await response.json();
+  return data.results.bindings;
+}
+
+// ---------------------------------------------------------------------------
+// Language
+// ---------------------------------------------------------------------------
+
+function switchLanguage() {
+  const lang = currentLang();
+  document.documentElement.lang = lang;
+
+  document.querySelectorAll('[data-en][data-ml]').forEach(el => {
+    el.textContent = el.getAttribute('data-' + lang);
+  });
+
+  // Re-render dynamic text, keeping the current selection.
+  const selected = panchayatSelect.value;
+  populatePanchayatList();
+  if (selected) {
+    panchayatSelect.value = selected;
+    displaySelectedPanchayat();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Fetch all data on load
+// ---------------------------------------------------------------------------
+
+async function fetchAllLSGData() {
   loadingAnimation.style.display = 'flex';
+  locationSelect.disabled = true;
 
-  const sparqlQuery = `
-            PREFIX wd:  <https://opendatakerala.wikibase.cloud/entity/>
-            PREFIX wdt: <https://opendatakerala.wikibase.cloud/prop/direct/>
-            PREFIX p:   <https://opendatakerala.wikibase.cloud/prop/>
-            PREFIX ps:  <https://opendatakerala.wikibase.cloud/prop/statement/>
-            PREFIX pq:  <https://opendatakerala.wikibase.cloud/prop/qualifier/>
-            PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-            PREFIX wikibase: <http://wikiba.se/ontology#>
-            PREFIX bd: <http://www.bigdata.com/rdf#>
-            # Wikidata Prefixes for Federation
-            PREFIX wd_wd: <http://www.wikidata.org/entity/>
-            PREFIX wd_wdt: <http://www.wikidata.org/prop/direct/>
+  const [odkResult, wdResult] = await Promise.allSettled([
+    runQuery(ODK_ENDPOINT, ODK_QUERY, true),
+    runQuery(WIKIDATA_ENDPOINT, WIKIDATA_QUERY, false)
+  ]);
 
-            SELECT
-            ?item
-            ?ilen
-            ?ilml
-            ?district
-            ?districtLabel
-            ?SEC_Kerala_code
-            ?LSG_localbody_code
-            ?population
-            ?malePopulation
-            ?femalePopulation
-            ?LGDcode
-            # 2015: point in time = 2015 OR end time = 2025
-            (COALESCE(
-                SAMPLE(?no2015_pt),
-                SAMPLE(?no2015_end)
-            ) AS ?no_of_wards_2015)
-            # 2025: start time = 2025, else fall back to 2015 value
-            (COALESCE(
-                SAMPLE(?no2025_start),
-                COALESCE(
-                SAMPLE(?no2015_pt),
-                SAMPLE(?no2015_end)
-                )
-            ) AS ?no_of_wards_2025)
-            WHERE {
+  loadingAnimation.style.display = 'none';
 
-            ?item wdt:P2 ?type .
-            VALUES ?type { wd:Q969 wd:Q24 wd:Q967 wd:Q968 wd:Q1064 }
-
-            OPTIONAL {
-                ?item rdfs:label ?ilml .
-                FILTER(LANG(?ilml) = "ml")
-            }
-            OPTIONAL {
-                ?item rdfs:label ?ilen .
-                FILTER(LANG(?ilen) = "en")
-            }
-
-            OPTIONAL { ?item wdt:P5  ?district . }
-            OPTIONAL { ?item wdt:P21 ?SEC_Kerala_code . }
-            OPTIONAL { ?item wdt:P20 ?LSG_localbody_code . }
-
-            # Federation to fetch Population and LGD Code from Wikidata
-            # Note: Must use Wikidata-specific prefixes inside SERVICE block
-            OPTIONAL {
-               SERVICE <https://query.wikidata.org/sparql> {
-                   SELECT ?LSG_localbody_code ?population ?malePopulation ?femalePopulation ?LGDcode WHERE {
-                       ?wdItem wd_wdt:P8573 ?LSG_localbody_code.
-                       OPTIONAL { ?wdItem wd_wdt:P1082 ?population. }
-                       OPTIONAL { ?wdItem wd_wdt:P1540 ?malePopulation. }
-                       OPTIONAL { ?wdItem wd_wdt:P1539 ?femalePopulation. }
-                       OPTIONAL { ?wdItem wd_wdt:P6425 ?LGDcode. }
-                   }
-               }
-            }
-
-            # -------- Wards for 2015 --------
-            OPTIONAL {
-                {
-                # case 1: number of wards with point in time = 2015
-                ?item p:P19 ?stmt2015_pt .
-                ?stmt2015_pt ps:P19 ?no2015_pt .
-                ?stmt2015_pt pq:P27 ?pt2015 .
-                FILTER(YEAR(?pt2015) = 2015)
-                }
-                UNION
-                {
-                # case 2: number of wards with end time = 2025 (old wards, valid for 2015)
-                ?item p:P19 ?stmt2015_end .
-                ?stmt2015_end ps:P19 ?no2015_end .
-                ?stmt2015_end pq:P29 ?end2025 .
-                FILTER(YEAR(?end2025) = 2025)
-                }
-            }
-
-            # -------- Wards for 2025 --------
-            OPTIONAL {
-                {
-                # number of wards with start time = 2025 (new wards)
-                ?item p:P19 ?stmt2025_start .
-                ?stmt2025_start ps:P19 ?no2025_start .
-                ?stmt2025_start pq:P28 ?start2025 .
-                FILTER(YEAR(?start2025) = 2025)
-                }
-            }
-
-            SERVICE wikibase:label {
-                bd:serviceParam wikibase:language "[AUTO_LANGUAGE],en".
-            }
-            }
-            GROUP BY
-            ?item
-            ?ilen
-            ?ilml
-            ?district
-            ?districtLabel
-            ?SEC_Kerala_code
-            ?LSG_localbody_code
-            ?population
-            ?malePopulation
-            ?femalePopulation
-            ?LGDcode
-          `;
-
-  const endpointUrl = 'https://opendatakerala.wikibase.cloud/query/sparql';
-
-  fetch(endpointUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Accept': 'application/json'
-    },
-    body: 'query=' + encodeURIComponent(sparqlQuery)
-  })
-    .then(response => response.json())
-    .then(data => {
-      lsgData = data.results.bindings;
-      loadingAnimation.style.display = 'none';
-      // Enable district selection
-      locationSelect.disabled = false;
-    })
-    .catch(error => {
-      console.error('Error fetching ODK data:', error);
-      loadingAnimation.style.display = 'none';
-      selectedPanchayat.textContent = "Error loading data. Please refresh.";
-    });
-}
-
-// 2. Populate Panchayat Dropdown based on District Selection
-function populatePanchayatList() {
-  const selectedDistrictId = locationSelect.value; // internal code like Q1419703
-  const selectedOption = locationSelect.options[locationSelect.selectedIndex];
-  const districtNameEn = selectedOption.getAttribute('data-en');
-  const districtNameMl = selectedOption.getAttribute('data-ml');
-  const curLang = document.getElementById("language-select").value;
-
-  if (!selectedDistrictId || !lsgData.length) {
-    panchayatSelect.innerHTML = '<option value="">-----</option>';
-    panchayatSelect.disabled = true;
-    clearDisplays();
-    document.getElementById('selected-location').textContent = '';
+  if (odkResult.status !== 'fulfilled') {
+    console.error('Error fetching OpenDataKerala data:', odkResult.reason);
+    selectedPanchayat.textContent = t('loadError');
     return;
   }
 
-  document.getElementById('selected-location').textContent = `${selectedOption.text} ജില്ല`;
+  // Index Wikidata rows by LSG code. Some items have several rows (multiple
+  // population values); keep the first value found for each field.
+  const wikidataByLsg = new Map();
+  if (wdResult.status === 'fulfilled') {
+    wdResult.value.forEach(row => {
+      const code = valueOf(row, 'lsg');
+      const entry = wikidataByLsg.get(code) || {};
+      ['population', 'male', 'female', 'lgd'].forEach(key => {
+        if (!entry[key] && valueOf(row, key)) entry[key] = valueOf(row, key);
+      });
+      wikidataByLsg.set(code, entry);
+    });
+  } else {
+    // Population and LGD code will show as N/A; the rest still works.
+    console.error('Error fetching Wikidata data:', wdResult.reason);
+  }
 
-  // Filter lsgData. We need to match district. 
-  const filtered = lsgData.filter(item => {
-    if (!item.districtLabel) return false;
-    // Check if districtLabel matches the English name of selected district
-    return item.districtLabel.value === districtNameEn;
+  lsgData = odkResult.value.map(item => {
+    item.wikidata = wikidataByLsg.get(valueOf(item, 'LSG_localbody_code')) || {};
+    return item;
   });
 
-  // Sort by label
-  filtered.sort((a, b) => {
-    const labelA = curLang === 'ml' ? (a.ilml?.value || a.ilen?.value) : (a.ilen?.value || a.ilml?.value);
-    const labelB = curLang === 'ml' ? (b.ilml?.value || b.ilen?.value) : (b.ilen?.value || b.ilml?.value);
-    return (labelA || '').localeCompare(labelB || '');
-  });
+  locationSelect.disabled = false;
+  populatePanchayatList();
+}
 
-  panchayatSelect.innerHTML = '<option value="">Select Panchayat</option>';
-  filtered.forEach(item => {
-    const label = curLang === 'ml' ? (item.ilml?.value || item.ilen?.value) : (item.ilen?.value || item.ilml?.value);
-    const option = document.createElement('option');
-    option.value = item.item.value; // Store URI as value
-    option.textContent = label || "Unknown";
-    panchayatSelect.appendChild(option);
-  });
+// ---------------------------------------------------------------------------
+// 2. Panchayat dropdown for the selected district
+// ---------------------------------------------------------------------------
 
+function populatePanchayatList() {
+  const selectedOption = locationSelect.options[locationSelect.selectedIndex];
+  const districtNameEn = selectedOption ? selectedOption.getAttribute('data-en') : '';
+
+  if (!locationSelect.value || !lsgData.length) {
+    panchayatSelect.replaceChildren(new Option('-----', ''));
+    panchayatSelect.disabled = true;
+    selectedLocation.textContent = '';
+    clearDisplays();
+    return;
+  }
+
+  selectedLocation.textContent = `${selectedOption.text} ${t('district')}`;
+
+  const filtered = lsgData
+    .filter(item => valueOf(item, 'districtLabel') === districtNameEn)
+    .map(item => ({ uri: item.item.value, label: labelOf(item) }))
+    .sort((a, b) => a.label.localeCompare(b.label, currentLang()));
+
+  const options = [new Option(t('selectPanchayat'), '')];
+  filtered.forEach(({ uri, label }) => options.push(new Option(label, uri)));
+  panchayatSelect.replaceChildren(...options);
   panchayatSelect.disabled = false;
   clearDisplays();
 }
 
-// 3. Display Selected Panchayat Data (Core + Wikidata fetch)
+// ---------------------------------------------------------------------------
+// 3. Show the selected panchayat
+// ---------------------------------------------------------------------------
+
 function displaySelectedPanchayat() {
   const uri = panchayatSelect.value;
-  if (!uri) {
+  const item = uri && lsgData.find(d => d.item.value === uri);
+  if (!item) {
     clearDisplays();
     return;
   }
 
-  const item = lsgData.find(d => d.item.value === uri);
-  if (!item) return;
+  selectedPanchayat.textContent = labelOf(item);
 
-  const curLang = document.getElementById("language-select").value;
-  const label = curLang === 'ml' ? (item.ilml?.value || item.ilen?.value) : (item.ilen?.value || item.ilml?.value);
+  const wards = selectedYear === '2015'
+    ? valueOf(item, 'no_of_wards_2015')
+    : valueOf(item, 'no_of_wards_2025');
+  wardsCountElement.textContent = wards || NA;
 
-  selectedPanchayat.textContent = label;
+  fillRow(panchayatData, [
+    item.wikidata.lgd,
+    valueOf(item, 'LSG_localbody_code'),
+    valueOf(item, 'SEC_Kerala_code')
+  ]);
+  panchayatTable.style.display = '';
 
-  // Wards
-  const count = selectedYear === '2015' ? (item.no_of_wards_2015?.value) : (item.no_of_wards_2025?.value);
-  wardsCountElement.textContent = count || "N/A";
+  fillRow(populationData, [
+    formatNumber(item.wikidata.population),
+    formatNumber(item.wikidata.male),
+    formatNumber(item.wikidata.female)
+  ]);
+  populationTable.style.display = '';
 
-  // Core Data Table (LSG, SEC)
-  const lsgCode = item.LSG_localbody_code?.value || "N/A";
-  const secCode = item.SEC_Kerala_code?.value || "N/A";
-  const lgdCode = item.LGDcode?.value || "N/A";
-
-  panchayatData.innerHTML = `
-             <tr>
-               <td class="has-text-centered">${lgdCode}</td>
-               <td class="has-text-centered">${lsgCode}</td>
-               <td class="has-text-centered">${secCode}</td>
-             </tr>
-          `;
-  panchayatTable.style.display = 'block';
-
-  // Population Table
-  const pop = item.population?.value || "N/A";
-  const mal = item.malePopulation?.value || "N/A";
-  const fem = item.femalePopulation?.value || "N/A";
-
-  const populationRow = `
-            <tr>
-              <td class="has-text-centered">${pop}</td>
-              <td class="has-text-centered">${mal}</td>
-              <td class="has-text-centered">${fem}</td>
-            </tr>
-          `;
-  populationData.innerHTML = populationRow;
-  populationTable.style.display = 'block';
+  sidenav.style.display = 'block';
 }
 
-// Event Listeners
+// ---------------------------------------------------------------------------
+// Init (script is loaded at the end of <body>, so the DOM is ready)
+// ---------------------------------------------------------------------------
+
+languageSelect.addEventListener('change', switchLanguage);
 locationSelect.addEventListener('change', populatePanchayatList);
 panchayatSelect.addEventListener('change', displaySelectedPanchayat);
-
 yearRadios.forEach(radio => {
-  radio.addEventListener('change', (e) => {
+  radio.addEventListener('change', e => {
     selectedYear = e.target.value;
-    displaySelectedPanchayat(); // Refresh display
+    displaySelectedPanchayat();
   });
 });
 
-// Init
-document.addEventListener('DOMContentLoaded', () => {
-  fetchAllLSGData();
-});
-
-
-function toggleSidenav() {
-  var locationDropdown = document.getElementById("location-select");
-  var panchayatDropdown = document.getElementById("panchayat-select");
-  var sidenav = document.getElementById("mySidenav");
-
-  if (locationDropdown.value === "") {
-    sidenav.style.display = "none";
-  } else if (panchayatDropdown.value !== "") {
-    sidenav.style.display = "block";
-  } else {
-    sidenav.style.display = "none";
-  }
-}
-
-window.addEventListener("DOMContentLoaded", function () {
-  var locationDropdown = document.getElementById("location-select");
-  locationDropdown.addEventListener("change", toggleSidenav);
-
-  var panchayatDropdown = document.getElementById("panchayat-select");
-  panchayatDropdown.addEventListener("change", toggleSidenav);
-
-  var sidenav = document.getElementById("mySidenav");
-  sidenav.style.display = "none";
-});
-
-// Set panchayatSelect as disabled initially
 panchayatSelect.disabled = true;
-panchayatTable.style.display = 'block';
-populationTable.style.display = 'none';
+clearDisplays();
+switchLanguage();
+fetchAllLSGData();
